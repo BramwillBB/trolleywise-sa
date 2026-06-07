@@ -1,5 +1,5 @@
 // Service worker — caches the app shell so TrolleyWise works fully offline.
-const CACHE = "trolleywise-v3";
+const CACHE = "trolleywise-v4";
 const ASSETS = [
   "./",
   "./index.html",
@@ -10,6 +10,7 @@ const ASSETS = [
   "./js/intelligence.js",
   "./js/scanner.js",
   "./js/ocr.js",
+  "./js/sync.js",
   "./manifest.webmanifest",
   "./icon.svg",
   "./icon-192.png",

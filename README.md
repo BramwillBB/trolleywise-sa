@@ -62,10 +62,27 @@ It runs full-screen and works offline.
 Stored in the browser's **IndexedDB** on the device. Settings → **Export backup** writes a
 JSON file you can keep or move to another phone (**Import backup**). Nothing leaves the device.
 
+## Optional: cloud sync & shared household list (free)
+
+The app is local-first and works with no account. If you *want* one shared list across the
+family's phones, turn on sync in **Settings → Cloud sync**. It uses **your own free Supabase
+project** — the app itself hosts nothing, so it stays free.
+
+1. Create a free project at **supabase.com**.
+2. In TrolleyWise: Settings → Cloud sync → **① Setup SQL** → copy the script → run it in
+   Supabase's **SQL Editor**.
+3. In Supabase **Settings → API**, copy the **Project URL** and **anon public** key into
+   TrolleyWise.
+4. Tap **Generate** for a household code, **② Test**, then **③ Enable sync**.
+5. Enter the *same* URL, key and household code on the other phones.
+
+How it works: dependency-free PostgREST calls (`js/sync.js`), last-write-wins merge, polling
+every ~8 s plus on app focus. Row-level security ties data to your unguessable household code,
+so other Supabase users can't read it. Currently syncs the **shared list + items** (prices and
+purchase history stay on-device for now).
+
 ## What's intentionally NOT here (to stay at zero cost)
 
-- **No cloud sync / shared household list** — would need a hosted backend ($). Backup/restore
-  via file is the free substitute. (Free tiers like Supabase could add sync later.)
 - **No runtime LLM** — every call to a hosted model costs money. The "intelligence" here is
   real on-device logic (cadence prediction, price comparison), not a language model. You could
   add your own API key later if you want generative features.

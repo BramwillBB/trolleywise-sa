@@ -7,6 +7,7 @@ import {
 } from "./intelligence.js";
 import { barcodeSupported, startScan } from "./scanner.js";
 import { recognizePrice } from "./ocr.js";
+import { Sync, mergeDecisions, SETUP_SQL } from "./sync.js";
 
 // ---------- in-memory state (rehydrated from IndexedDB) ----------
 const state = {
@@ -37,6 +38,7 @@ async function loadAll() {
   state.stores.sort((a, b) => (a.order ?? 999) - (b.order ?? 999) || a.name.localeCompare(b.name));
   state.activeStoreId = await settings.get("activeStoreId", state.stores[0]?.id);
   state.shoppingDays = await settings.get("shoppingDays", [6, 0]);
+  state.sync = await settings.get("sync", { url: "", key: "", household: "", on: false });
 }
 
 // Order categories according to the active store's preference.
@@ -70,12 +72,15 @@ async function findOrCreateItem(name, { barcode = "", categoryId = "other" } = {
   }
   let item = state.items.find((i) => i.name.trim().toLowerCase() === norm);
   if (!item) {
-    item = { id: uid(), name: name.trim(), categoryId, unit: "ea", barcode, cadenceDays: null, lastBoughtAt: null };
+    item = { id: uid(), name: name.trim(), categoryId, unit: "ea", barcode, cadenceDays: null, lastBoughtAt: null, updatedAt: Date.now() };
     await db.put("items", item);
     state.items.push(item);
+    markDirty("item", item.id, item);
   } else if (barcode && !item.barcode) {
     item.barcode = barcode;
+    item.updatedAt = Date.now();
     await db.put("items", item);
+    markDirty("item", item.id, item);
   }
   return item;
 }
@@ -84,18 +89,26 @@ async function addToList(itemId, qty = 1) {
   const existing = state.listItems.find((li) => li.itemId === itemId && !li.checked);
   if (existing) {
     existing.qty = (existing.qty || 1) + qty;
+    existing.updatedAt = Date.now();
     await db.put("listItems", existing);
+    markDirty("listItem", existing.id, existing);
   } else {
-    const li = { id: uid(), itemId, qty, note: "", checked: false, addedAt: Date.now() };
+    const li = { id: uid(), itemId, qty, note: "", checked: false, addedAt: Date.now(), updatedAt: Date.now() };
     await db.put("listItems", li);
     state.listItems.push(li);
+    markDirty("listItem", li.id, li);
   }
 }
 
-async function updateListItem(li) { await db.put("listItems", li); }
+async function updateListItem(li) {
+  li.updatedAt = Date.now();
+  await db.put("listItems", li);
+  markDirty("listItem", li.id, li);
+}
 async function removeListItem(id) {
   await db.delete("listItems", id);
   state.listItems = state.listItems.filter((li) => li.id !== id);
+  markDirty("listItem", id, null, true);
 }
 
 async function setPrice(itemId, storeId, price, unitPrice = null) {
@@ -115,7 +128,7 @@ async function finishShop() {
     await db.put("purchases", purchase);
     state.purchases.push(purchase);
     const it = itemById(li.itemId);
-    if (it) { it.lastBoughtAt = now; await db.put("items", it); }
+    if (it) { it.lastBoughtAt = now; it.updatedAt = now; await db.put("items", it); markDirty("item", it.id, it); }
     await removeListItem(li.id);
   }
   await settings.set("lastTripAt", now);
@@ -503,10 +516,86 @@ function renderSettingsView(view) {
   dataBox.querySelector("#importFile").addEventListener("change", importData);
   dataBox.querySelector("#resetBtn").addEventListener("click", resetApp);
 
+  view.appendChild(renderSyncCard());
+
   const ver = document.createElement("p");
   ver.className = "muted tiny center";
   ver.textContent = "TrolleyWise SA · MVP v0.1 · works offline";
   view.appendChild(ver);
+}
+
+function renderSyncCard() {
+  const c = document.createElement("section");
+  c.className = "card";
+  const s = state.sync || {};
+  c.innerHTML = `<h3>☁️ Cloud sync &amp; shared list <span class="muted tiny">(optional, free)</span></h3>
+    <p class="muted tiny">Share one list across phones at home. Powered by <b>your own free Supabase project</b>, so the app stays free. Currently: <b id="syncStatus">${s.on ? "On" : "Off"}</b></p>
+    <label class="field">Project URL
+      <input id="syURL" placeholder="https://xxxx.supabase.co" value="${esc(s.url || "")}"/>
+    </label>
+    <label class="field">Anon public key
+      <input id="syKey" type="password" placeholder="eyJhbGci…" value="${esc(s.key || "")}"/>
+    </label>
+    <label class="field">Household code (share with your family)
+      <span class="inline"><input id="syHouse" placeholder="household code" value="${esc(s.household || "")}"/><button id="syGen" class="ghost">Generate</button></span>
+    </label>
+    <div class="btnrow">
+      <button id="sySql" class="ghost">① Setup SQL</button>
+      <button id="syTest" class="ghost">② Test</button>
+      <button id="syToggle" class="primary">${s.on ? "Disable sync" : "③ Enable sync"}</button>
+    </div>
+    <p id="syMsg" class="muted tiny"></p>`;
+  const readCfg = () => ({
+    url: c.querySelector("#syURL").value.trim(),
+    key: c.querySelector("#syKey").value.trim(),
+    household: c.querySelector("#syHouse").value.trim(),
+    on: !!(state.sync && state.sync.on),
+  });
+  const setMsg = (t, ok) => { const m = c.querySelector("#syMsg"); m.textContent = t; m.style.color = ok ? "var(--green-d)" : "var(--danger)"; };
+  c.querySelector("#syGen").addEventListener("click", () => {
+    c.querySelector("#syHouse").value = (crypto.randomUUID ? crypto.randomUUID() : "h-" + Math.random().toString(36).slice(2) + Date.now().toString(36));
+  });
+  c.querySelector("#sySql").addEventListener("click", showSqlModal);
+  c.querySelector("#syTest").addEventListener("click", async () => {
+    const cl = new Sync(readCfg());
+    if (!cl.configured) { setMsg("Fill in URL, key and household code first.", false); return; }
+    setMsg("Testing…", true);
+    try { await cl.test(); setMsg("✓ Connected — setup looks good.", true); }
+    catch (e) { setMsg("✗ " + e.message, false); }
+  });
+  c.querySelector("#syToggle").addEventListener("click", async () => {
+    const cfg = readCfg();
+    if (!(state.sync && state.sync.on)) {
+      const cl = new Sync(cfg);
+      if (!cl.configured) { setMsg("Fill in URL, key and household code first.", false); return; }
+      setMsg("Enabling…", true);
+      try { await cl.test(); } catch (e) { setMsg("✗ " + e.message, false); return; }
+      state.sync = { ...cfg, on: true }; await settings.set("sync", state.sync);
+      startSync(); await pushAllLocal(); await syncPull();
+      toast("Cloud sync enabled.");
+    } else {
+      state.sync = { ...cfg, on: false }; await settings.set("sync", state.sync); stopSync();
+      toast("Sync disabled — data stays on this device.");
+    }
+    render();
+  });
+  return c;
+}
+
+function showSqlModal() {
+  const modal = makeModal();
+  modal.body.innerHTML = `<h3>One-time Supabase setup</h3>
+    <ol class="howto">
+      <li>Create a free project at <b>supabase.com</b>.</li>
+      <li>Open <b>SQL Editor</b> → paste &amp; run the script below.</li>
+      <li>In <b>Settings → API</b>, copy the <b>Project URL</b> and <b>anon public</b> key into TrolleyWise.</li>
+    </ol>
+    <textarea id="sqlBox" readonly rows="9" class="sqlbox">${esc(SETUP_SQL)}</textarea>
+    <button id="copySql" class="primary full">Copy SQL</button>`;
+  modal.body.querySelector("#copySql").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(SETUP_SQL); toast("SQL copied."); }
+    catch (_) { const t = modal.body.querySelector("#sqlBox"); t.select(); document.execCommand("copy"); toast("SQL copied."); }
+  });
 }
 
 function renderStoreEditor(s) {
@@ -633,6 +722,75 @@ function renderInstallCard() {
     <button id="installBtn" class="primary full">Install TrolleyWise</button>`;
   card.querySelector("#installBtn").addEventListener("click", triggerInstall);
   return card;
+}
+
+// ---------- cloud sync (optional) ----------
+let syncClient = null;
+let syncTimer = null;
+let flushTimer = null;
+const pendingPush = new Map(); // "kind:id" -> { kind, id, data, deleted }
+
+// Queue a local change for upload (no-op if sync is off).
+function markDirty(kind, id, data, deleted = false) {
+  if (!syncClient) return;
+  pendingPush.set(kind + ":" + id, { kind, id, data, deleted });
+  clearTimeout(flushTimer);
+  flushTimer = setTimeout(flushPush, 1000);
+}
+
+async function flushPush() {
+  if (!syncClient || !pendingPush.size) return;
+  const rows = [...pendingPush.values()];
+  pendingPush.clear();
+  try { await syncClient.push(rows); }
+  catch (e) { rows.forEach((r) => pendingPush.set(r.kind + ":" + r.id, r)); /* retry next time */ }
+}
+
+async function syncPull() {
+  if (!syncClient) return;
+  try {
+    const since = await settings.get("syncLastPull", null);
+    const rows = await syncClient.pull(since);
+    if (!rows.length) return;
+    const d = mergeDecisions(rows, state.items, state.listItems);
+    for (const it of d.itemPut) { await db.put("items", it); upsertInto(state.items, it); }
+    for (const id of d.itemDel) { await db.delete("items", id); removeFrom(state.items, id); }
+    for (const li of d.liPut) { await db.put("listItems", li); upsertInto(state.listItems, li); }
+    for (const id of d.liDel) { await db.delete("listItems", id); removeFrom(state.listItems, id); }
+    if (d.lastPull) await settings.set("syncLastPull", d.lastPull);
+    if (d.itemPut.length || d.itemDel.length || d.liPut.length || d.liDel.length) render();
+  } catch (e) { /* offline or misconfigured — try again next tick */ }
+}
+
+function upsertInto(arr, obj) {
+  const i = arr.findIndex((x) => x.id === obj.id);
+  if (i >= 0) arr[i] = obj; else arr.push(obj);
+}
+function removeFrom(arr, id) {
+  const i = arr.findIndex((x) => x.id === id);
+  if (i >= 0) arr.splice(i, 1);
+}
+
+function startSync() {
+  stopSync();
+  if (!state.sync || !state.sync.on) return;
+  syncClient = new Sync(state.sync);
+  if (!syncClient.configured) { syncClient = null; return; }
+  syncPull();
+  syncTimer = setInterval(syncPull, 8000);
+}
+function stopSync() {
+  syncClient = null;
+  if (syncTimer) clearInterval(syncTimer);
+  syncTimer = null;
+}
+
+// Push every local item + list item once (used when first enabling sync).
+async function pushAllLocal() {
+  if (!syncClient) return;
+  for (const it of state.items) markDirty("item", it.id, it);
+  for (const li of state.listItems) markDirty("listItem", li.id, li);
+  await flushPush();
 }
 
 // ---------- scanner + price dialogs ----------
@@ -797,6 +955,8 @@ async function boot() {
   await seedIfEmpty({ SEED_STORES, SEED_CATALOG, DEFAULT_CATEGORY_ORDER });
   await loadAll();
   render();
+  startSync();
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) syncPull(); });
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("./sw.js").catch(() => {});
   }
