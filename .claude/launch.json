@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "trolleywise",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["serve.js", "5180"],
+      "cwd": "app",
+      "port": 5180
+    }
+  ]
+}
